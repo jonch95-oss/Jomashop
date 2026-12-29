@@ -28,6 +28,9 @@ export type ShopifyProduct = {
   body_html?: string;
   vendor?: string;
   product_type?: string;
+  /** Shopify product status: active | draft | archived. Optional because
+   *  compact cache rows and older fixtures may omit it. */
+  status?: string;
   tags?: string | string[];
   images?: Array<{ src: string; alt?: string | null }>;
   options?: Array<{ name: string; values: string[] }>;

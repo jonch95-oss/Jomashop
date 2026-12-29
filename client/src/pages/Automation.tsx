@@ -101,6 +101,20 @@ function OnOff({ on, onLabel = "Enabled", offLabel = "Disabled" }: { on: boolean
 export default function Automation() {
   const queryClient = useQueryClient();
   const q = useQuery<Status>({ queryKey: ["/api/automation/status"] });
+  const metricsQ = useQuery<{
+    ok: boolean;
+    metrics: {
+      inventory: { pushes: number; skips: number; errors: number; notFound: number; skipReasons: Record<string, number> };
+      autoCreate: { created: number; skipped: number; errors: number; skipReasons: Record<string, number> };
+    };
+    carried: { lastRefreshAt: number | null; carriedCount: number; knownCount: number; lastRefreshError: string | null };
+  }>({ queryKey: ["/api/jomashop/sync-metrics"] });
+  const autoCreateQ = useQuery<{
+    ok: boolean;
+    config: { enabled: boolean; sweepHours: number; denyTags: string[]; denyVendors: string[] };
+    lastSweep: { note: string; counts: { scanned: number; eligible: number; created: number; skipped: number; alreadyListed: number } } | null;
+    recentAttempts: Array<{ shopifySku: string; title: string | null; status: string; reason: string | null; updatedAt: number }>;
+  }>({ queryKey: ["/api/automation/auto-create/status"] });
   const [invRun, setInvRun] = useState<InventoryRun | null>(null);
   const [orderRun, setOrderRun] = useState<OrderPull | null>(null);
 
@@ -400,6 +414,69 @@ export default function Automation() {
           </CardContent>
         </Card>
       )}
+
+      <div className="mb-4 grid gap-4 md:grid-cols-2">
+        <Card data-testid="card-inventory-metrics">
+          <CardHeader className="border-b border-card-border">
+            <CardTitle className="text-sm">Inventory push metrics</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2 pt-4 text-xs">
+            {metricsQ.data ? (
+              <>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Pushes / skips / errors</span>
+                  <span className="tabular-nums">
+                    {metricsQ.data.metrics.inventory.pushes} / {metricsQ.data.metrics.inventory.skips} /{" "}
+                    {metricsQ.data.metrics.inventory.errors}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">404 not found</span>
+                  <span className="tabular-nums">{metricsQ.data.metrics.inventory.notFound}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Carried SKUs</span>
+                  <span className="tabular-nums">{metricsQ.data.carried.carriedCount}</span>
+                </div>
+                <p className="text-muted-foreground">
+                  Only carried SKUs are PUT to Jomashop. Skips are expected for rejected or unknown listings.
+                </p>
+              </>
+            ) : (
+              <p className="text-muted-foreground">Metrics load after the first inventory webhook or sync.</p>
+            )}
+          </CardContent>
+        </Card>
+        <Card data-testid="card-auto-create">
+          <CardHeader className="border-b border-card-border">
+            <CardTitle className="text-sm">Automatic listing creation</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2 pt-4 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="text-muted-foreground">Auto-create</span>
+              <OnOff on={Boolean(autoCreateQ.data?.config.enabled)} />
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-muted-foreground">Sweep interval</span>
+              <span>{autoCreateQ.data?.config.sweepHours ?? "—"} h</span>
+            </div>
+            {autoCreateQ.data?.lastSweep && (
+              <p className="text-muted-foreground">{autoCreateQ.data.lastSweep.note}</p>
+            )}
+            <div className="max-h-40 overflow-auto">
+              {(autoCreateQ.data?.recentAttempts ?? [])
+                .filter((a) => a.status === "skipped" || a.status === "error")
+                .slice(0, 12)
+                .map((a) => (
+                  <div key={`${a.shopifySku}-${a.updatedAt}`} className="border-t border-card-border py-1">
+                    <span className="font-mono">{a.shopifySku || "—"}</span>
+                    <span className="text-muted-foreground"> — {a.reason || a.status}</span>
+                  </div>
+                ))}
+            </div>
+          </CardContent>
+        </Card>
+      </div>
 
       <Card data-testid="card-automation-jobs">
         <CardHeader className="border-b border-card-border">

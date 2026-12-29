@@ -255,6 +255,27 @@ sqlite.exec(`
     updated_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS portal_styles_jomashop_sku_idx ON portal_styles (jomashop_sku);
+  CREATE TABLE IF NOT EXISTS jomashop_carried_skus (
+    sku TEXT PRIMARY KEY,
+    carried INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'unknown',
+    last_404_at INTEGER,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS auto_create_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shop_domain TEXT,
+    shopify_product_id TEXT NOT NULL,
+    shopify_sku TEXT,
+    title TEXT,
+    brand TEXT,
+    status TEXT NOT NULL,
+    reason TEXT,
+    details_json TEXT,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (shopify_product_id, shopify_sku)
+  );
+  CREATE INDEX IF NOT EXISTS auto_create_attempts_status_idx ON auto_create_attempts (status);
 `);
 
 // Lightweight migration: add access_token_enc to stores if it's missing
@@ -392,6 +413,36 @@ export interface IStorage {
   getPortalStyleBySku(vendorSku: string): PortalStyle | undefined;
   upsertPortalStyle(input: InsertPortalStyle): PortalStyle;
   clearPortalStyles(): number;
+
+  // Jomashop carried-SKU set (inventory PUT gate)
+  getCarriedSku(sku: string): CarriedSkuRow | undefined;
+  listCarriedSkus(): CarriedSkuRow[];
+  upsertCarriedSku(input: CarriedSkuRow): CarriedSkuRow;
+  markAllCarriedSkusNotCarried(exceptSkus?: string[]): void;
+
+  // Auto-create listing attempts (skip/create reasons for the dashboard)
+  upsertAutoCreateAttempt(input: AutoCreateAttemptRow): AutoCreateAttemptRow;
+  listAutoCreateAttempts(limit?: number): AutoCreateAttemptRow[];
+}
+
+export type CarriedSkuRow = {
+  sku: string;
+  carried: boolean;
+  source: string;
+  last404At: number | null;
+  updatedAt: number;
+};
+
+export type AutoCreateAttemptRow = {
+  shopDomain: string | null;
+  shopifyProductId: string;
+  shopifySku: string;
+  title: string | null;
+  brand: string | null;
+  status: string;
+  reason: string | null;
+  detailsJson: string | null;
+  updatedAt: number;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -707,6 +758,106 @@ export class DatabaseStorage implements IStorage {
     const before = db.select().from(portalStyles).all().length;
     db.delete(portalStyles).run();
     return before;
+  }
+
+  getCarriedSku(sku: string): CarriedSkuRow | undefined {
+    const row = sqlite
+      .prepare(
+        "SELECT sku, carried, source, last_404_at AS last404At, updated_at AS updatedAt FROM jomashop_carried_skus WHERE sku = ?",
+      )
+      .get(sku) as
+      | { sku: string; carried: number; source: string; last404At: number | null; updatedAt: number }
+      | undefined;
+    if (!row) return undefined;
+    return { ...row, carried: Boolean(row.carried) };
+  }
+  listCarriedSkus(): CarriedSkuRow[] {
+    const rows = sqlite
+      .prepare(
+        "SELECT sku, carried, source, last_404_at AS last404At, updated_at AS updatedAt FROM jomashop_carried_skus",
+      )
+      .all() as Array<{
+      sku: string;
+      carried: number;
+      source: string;
+      last404At: number | null;
+      updatedAt: number;
+    }>;
+    return rows.map((r) => ({ ...r, carried: Boolean(r.carried) }));
+  }
+  upsertCarriedSku(input: CarriedSkuRow): CarriedSkuRow {
+    sqlite
+      .prepare(
+        `INSERT INTO jomashop_carried_skus (sku, carried, source, last_404_at, updated_at)
+         VALUES (@sku, @carried, @source, @last404At, @updatedAt)
+         ON CONFLICT(sku) DO UPDATE SET
+           carried = excluded.carried,
+           source = excluded.source,
+           last_404_at = excluded.last_404_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run({
+        sku: input.sku,
+        carried: input.carried ? 1 : 0,
+        source: input.source,
+        last404At: input.last404At,
+        updatedAt: input.updatedAt,
+      });
+    return input;
+  }
+  markAllCarriedSkusNotCarried(exceptSkus: string[] = []): void {
+    const now = Date.now();
+    if (exceptSkus.length === 0) {
+      sqlite
+        .prepare("UPDATE jomashop_carried_skus SET carried = 0, source = 'refresh-miss', updated_at = ?")
+        .run(now);
+      return;
+    }
+    const placeholders = exceptSkus.map(() => "?").join(",");
+    sqlite
+      .prepare(
+        `UPDATE jomashop_carried_skus SET carried = 0, source = 'refresh-miss', updated_at = ? WHERE sku NOT IN (${placeholders})`,
+      )
+      .run(now, ...exceptSkus);
+  }
+
+  upsertAutoCreateAttempt(input: AutoCreateAttemptRow): AutoCreateAttemptRow {
+    sqlite
+      .prepare(
+        `INSERT INTO auto_create_attempts
+           (shop_domain, shopify_product_id, shopify_sku, title, brand, status, reason, details_json, updated_at)
+         VALUES (@shopDomain, @shopifyProductId, @shopifySku, @title, @brand, @status, @reason, @detailsJson, @updatedAt)
+         ON CONFLICT(shopify_product_id, shopify_sku) DO UPDATE SET
+           shop_domain = excluded.shop_domain,
+           title = excluded.title,
+           brand = excluded.brand,
+           status = excluded.status,
+           reason = excluded.reason,
+           details_json = excluded.details_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run({
+        shopDomain: input.shopDomain,
+        shopifyProductId: input.shopifyProductId,
+        shopifySku: input.shopifySku ?? "",
+        title: input.title,
+        brand: input.brand,
+        status: input.status,
+        reason: input.reason,
+        detailsJson: input.detailsJson,
+        updatedAt: input.updatedAt,
+      });
+    return input;
+  }
+  listAutoCreateAttempts(limit = 200): AutoCreateAttemptRow[] {
+    const rows = sqlite
+      .prepare(
+        `SELECT shop_domain AS shopDomain, shopify_product_id AS shopifyProductId, shopify_sku AS shopifySku,
+                title, brand, status, reason, details_json AS detailsJson, updated_at AS updatedAt
+         FROM auto_create_attempts ORDER BY updated_at DESC LIMIT ?`,
+      )
+      .all(limit) as AutoCreateAttemptRow[];
+    return rows;
   }
 }
 

@@ -9,6 +9,8 @@
     "start": "NODE_ENV=production node dist/index.cjs",
     "check": "tsc",
     "test:mapping": "tsx script/test-mapping.ts",
+    "test:inventory": "tsx script/test-inventory-sync.ts",
+    "test": "npm run test:mapping && npm run test:inventory",
     "db:push": "drizzle-kit push"
   },
   "dependencies": {
