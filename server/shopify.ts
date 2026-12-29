@@ -285,6 +285,7 @@ function normalizeProduct(p: ShopifyGraphProduct): ShopifyProduct {
     body_html: truncatedBody,
     vendor: p.vendor ?? "",
     product_type: p.productType ?? "",
+    status: p.status,
     tags: p.tags,
     images,
     options: p.options.map((o) => ({ name: o.name, values: o.values })),
@@ -666,6 +667,83 @@ export async function fetchShopifyProductContext(
         label: e.node.definition?.name || e.node.key,
       })),
     };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fetch one Shopify product by numeric id, including variants, tags, images,
+ * metafields, and status. Used by auto-create so a products/update webhook
+ * does not have to paginate the whole catalog.
+ */
+export async function fetchShopifyProductById(
+  productId: string | number,
+): Promise<ShopifyProduct | null> {
+  const conn = getActiveShopifyConnection();
+  if (!conn) return null;
+  const numericId = String(productId).match(/(\d+)$/)?.[1] ?? String(productId);
+  const gid = `gid://shopify/Product/${numericId}`;
+  const endpoint = `https://${conn.shopDomain}/admin/api/${ADMIN_API_VERSION}/graphql.json`;
+  const query = `
+    query ProductById($id: ID!) {
+      product(id: $id) {
+        id
+        title
+        handle
+        descriptionHtml
+        vendor
+        productType
+        status
+        tags
+        options { id name values }
+        images(first: 10) { edges { node { url altText } } }
+        metafields(first: ${METAFIELDS_PER_PRODUCT}) {
+          edges {
+            node {
+              namespace
+              key
+              value
+              type
+              definition { name }
+            }
+          }
+        }
+        variants(first: 100) {
+          edges {
+            node {
+              id
+              title
+              sku
+              price
+              compareAtPrice
+              barcode
+              inventoryQuantity
+              selectedOptions { name value }
+            }
+          }
+        }
+      }
+    }
+  `;
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Shopify-Access-Token": conn.accessToken,
+      },
+      body: JSON.stringify({ query, variables: { id: gid } }),
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as {
+      data?: { product?: ShopifyGraphProduct | null };
+      errors?: Array<{ message: string }>;
+    };
+    if (body.errors && body.errors.length > 0) return null;
+    const node = body.data?.product;
+    if (!node) return null;
+    return normalizeProduct(node);
   } catch {
     return null;
   }

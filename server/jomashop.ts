@@ -26,13 +26,27 @@ let refreshInFlight: Promise<void> | null = null;
 const FIVE_DAYS_MS = 5 * 24 * 60 * 60 * 1000;
 const REFRESH_LEEWAY_MS = 6 * 60 * 60 * 1000; // refresh 6h early
 
-// The vendor API has shipped the session endpoint as both `/v1/sessions`
-// (plural, what the client historically called) and `/v1/session` (singular,
-// what the README/vendor prose documents). A 404 on one must not block login
-// when the other is correct, so we try them in order and remember whichever
-// answers. An operator can pin the path with JOMASHOP_SESSION_PATH to skip the
-// probe entirely.
-const DEFAULT_SESSION_PATHS = ["/v1/sessions", "/v1/session"] as const;
+// Cloudflare in front of the vendor API returns 403 error 1010 when a request
+// has no User-Agent. Every Jomashop call — login included — must send one.
+export const JOMASHOP_USER_AGENT = "LuxeSupply-Jomashop-Bridge/1.0";
+
+export function jomashopHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    "User-Agent": JOMASHOP_USER_AGENT,
+    Accept: "application/json",
+    ...extra,
+  };
+}
+
+// Tokens are obtained with POST only. PUT /v1/session (and PUT /v1/sessions)
+// revokes other outstanding tokens for the vendor account, so this client
+// never refreshes that way — expiry and 401 both trigger a fresh POST login.
+//
+// The vendor API has shipped the session endpoint as both `/v1/session`
+// (singular, documented) and `/v1/sessions` (plural). A 404 on one must not
+// block login when the other is correct, so we try them in order and remember
+// whichever answers. An operator can pin the path with JOMASHOP_SESSION_PATH.
+const DEFAULT_SESSION_PATHS = ["/v1/session", "/v1/sessions"] as const;
 let resolvedSessionPath: string | null = null;
 
 function sessionPathCandidates(): string[] {
@@ -77,7 +91,7 @@ async function loginInternal(cfg: JomashopConfig): Promise<void> {
   for (const path of candidates) {
     const res = await fetch(`${cfg.baseUrl}${path}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: jomashopHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ user: { email: cfg.email, password: cfg.password } }),
     });
     // A 404 means this path doesn't exist on the live API — try the alternate.
@@ -110,35 +124,10 @@ async function loginInternal(cfg: JomashopConfig): Promise<void> {
 }
 
 async function refreshInternal(cfg: JomashopConfig): Promise<void> {
-  if (!token) return loginInternal(cfg);
-  // Refresh against the resolved (or first-candidate) session path. If we never
-  // resolved one, fall straight back to a full login which runs the full probe.
-  const path = resolvedSessionPath || sessionPathCandidates()[0];
-  const res = await fetch(`${cfg.baseUrl}${path}`, {
-    method: "PUT",
-    headers: {
-      Authorization: `Bearer ${token.jwt}`,
-      "Content-Type": "application/json",
-    },
-  });
-  if (res.status === 401 || res.status === 404) {
-    // Refresh failed (expired token, or this path no longer answers) — do a
-    // full login, which re-probes the session endpoints.
-    token = null;
-    return loginInternal(cfg);
-  }
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`Jomashop refresh failed (${res.status}): ${text || res.statusText}`);
-  }
-  const auth = res.headers.get("authorization") || res.headers.get("Authorization");
-  if (auth) {
-    const jwt = auth.replace(/^Bearer\s+/i, "").trim();
-    token = { jwt, expiresAt: Date.now() + FIVE_DAYS_MS };
-  } else {
-    // Some refresh endpoints keep the same token; just extend expiry.
-    token = { ...token, expiresAt: Date.now() + FIVE_DAYS_MS };
-  }
+  // Never PUT the session endpoint: that call revokes other tokens. Obtain a
+  // new JWT with POST login instead.
+  token = null;
+  return loginInternal(cfg);
 }
 
 async function ensureToken(cfg: JomashopConfig): Promise<void> {
@@ -325,10 +314,10 @@ export async function jomashopRequest<T = unknown>(
     await acquireRateSlot(opts.method || "GET");
     return fetch(url.toString(), {
       method: opts.method || "GET",
-      headers: {
+      headers: jomashopHeaders({
         Authorization: `Bearer ${token!.jwt}`,
         ...(opts.body ? { "Content-Type": "application/json" } : {}),
-      },
+      }),
       body: opts.body ? JSON.stringify(opts.body) : undefined,
     });
   };

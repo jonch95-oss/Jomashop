@@ -110,7 +110,8 @@ The Jomashop client (`server/jomashop.ts`) handles:
   `/v1/session` (singular); the client tries `/v1/sessions` first and falls back
   to `/v1/session` on a **404**, then remembers whichever answered. Set
   `JOMASHOP_SESSION_PATH` to pin one path and skip the probe.
-- Refresh via `PUT` on the resolved session path before the 5-day TTL expires
+- Re-login via `POST` before the 5-day TTL expires. `PUT /v1/session` is never
+  called because it revokes other tokens. Every request sends a `User-Agent`.
 - Automatic re-login on **401** (and re-probe on **404**) at any time
 - Single-flight refresh: concurrent requests share one in-flight refresh promise
 
@@ -452,6 +453,35 @@ auth, no manual token) while the standalone Render dashboard keeps working with
 `ADMIN_TOKEN`. Setup steps (App URL, callback URL, scopes, embedded=true) are in
 [docs/SHOPIFY_EMBEDDED_SETUP.md](docs/SHOPIFY_EMBEDDED_SETUP.md); `shopify.app.toml`
 mirrors the Dev Dashboard configuration.
+
+## Inventory webhook gate and auto-create
+
+Inventory webhooks (`inventory_levels/update`, `products/update`) update
+**only the SKU(s) from that delivery**, and only when Jomashop currently
+carries the SKU. The carried set is refreshed from `GET /v1/inventory`,
+seeded from successful local creates, and a SKU is dropped after a 404
+until it is recreated or the set is refreshed. Rejected/failed listings
+are not retried. Shopify draft/active toggling still runs on inventory
+webhooks for recorded SKUs even when Jomashop does not carry them.
+
+Bursts are debounced (`INVENTORY_WEBHOOK_DEBOUNCE_MS`, default 2500).
+Process-wide rate limiting and 429/5xx backoff still apply. Verify the
+error-rate drop with `GET /api/jomashop/sync-metrics` (pushes vs skips vs
+errors, including 404s).
+
+Automatic listing creation is on by default (`AUTO_CREATE_ENABLED=true`).
+When a product is active, in stock, and has images, `products/create` /
+`products/update` and a sweep every `AUTO_CREATE_SWEEP_HOURS` (default 3)
+create it on Jomashop through the existing mapping and guards. Tags such
+as `no-jomashop` and vendor/brand allow/deny lists can exclude products.
+Unresolved mapping is skipped and recorded on the Automation page.
+
+```
+GET  /api/jomashop/sync-metrics
+POST /api/jomashop/carried-skus/refresh
+GET  /api/automation/auto-create/status
+POST /api/automation/auto-create/sweep   { "dryRun": true }
+```
 
 ## Automation (auto-sync foundation)
 

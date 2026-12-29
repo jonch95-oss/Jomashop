@@ -6,13 +6,11 @@
 // header against the raw request body.
 //
 // Topics handled:
-//   - inventory_levels/update — updates Jomashop inventory for any SKU
-//     previously marked "pushed" in push_statuses.
-//   - products/update — refreshes price/quantity for pushed variants of the
-//     given product.
-//
-// The endpoints NEVER create new Jomashop products from a webhook. Inventory
-// auto-sync only fires for SKUs the operator already pushed.
+//   - inventory_levels/update — updates Jomashop inventory for the SKU
+//     resolved from that webhook only, and only if Jomashop currently
+//     carries it. Shopify draft/active toggling still runs for recorded SKUs.
+//   - products/update / products/create — refresh inventory for that
+//     product's variants, and auto-create a Jomashop listing when eligible.
 
 import crypto from "node:crypto";
 import type { Express, Request, Response } from "express";
@@ -20,6 +18,18 @@ import { storage } from "./storage";
 import { jomashopConfigured, jomashopRequest } from "./jomashop";
 import { getActiveShopifyConnection, fetchVariantUnitCost } from "./shopify";
 import { charmRetailWithMarginFloor } from "./mapping";
+import {
+  isSkuCarried,
+  markSkuCarried,
+  markSkuNotCarried,
+  seedCarriedFromPushStatuses,
+} from "./carried_skus";
+import {
+  recordInventoryError,
+  recordInventoryPush,
+  recordInventorySkip,
+} from "./sync_metrics";
+import { scheduleAutoCreateFromWebhook } from "./auto_create";
 
 type RawBodyRequest = Request & { rawBody?: Buffer | string | unknown };
 
@@ -228,6 +238,7 @@ export async function pushInventoryUpdate(opts: {
     (shopDomain && storage.getPushStatusBySku(shopDomain, shopifySku)) ||
     storage.listPushStatuses().find((r) => r.shopifySku === shopifySku);
   if (!lookup) {
+    recordInventorySkip("never-pushed");
     return {
       status: "skipped",
       message: `SKU ${shopifySku} has not been pushed to Jomashop yet — skipping inventory update`,
@@ -251,10 +262,28 @@ export async function pushInventoryUpdate(opts: {
     fallbackQuantity: qty,
   });
   if (!jomashopConfigured()) {
+    recordInventorySkip("jomashop-unconfigured");
     return {
       status: "skipped",
       message: "Jomashop credentials not configured — cannot apply inventory webhook",
       details: { shopifyVisibility: visibility },
+    };
+  }
+  seedCarriedFromPushStatuses();
+  const targetSkuPreview = lookup.jomashopSku || lookup.shopifySku;
+  const carried =
+    isSkuCarried(targetSkuPreview) ||
+    isSkuCarried(lookup.shopifySku) ||
+    (lookup.jomashopSku ? isSkuCarried(lookup.jomashopSku) : false);
+  // Shopify draft/active toggling already ran above. Inventory PUTs are
+  // gated on the carried-SKU set so rejected/failed/unknown listings are
+  // never retried until Jomashop lists them again.
+  if (!carried) {
+    recordInventorySkip("not-carried");
+    return {
+      status: "skipped",
+      message: `SKU ${targetSkuPreview} is not carried on Jomashop — skipping inventory update`,
+      details: { shopifyVisibility: visibility, carried: false },
     };
   }
   let price =
@@ -341,6 +370,17 @@ export async function pushInventoryUpdate(opts: {
     path: `/v1/inventory/${encodeURIComponent(targetSku)}`,
     body,
   });
+  if (resp.ok) {
+    recordInventoryPush();
+    markSkuCarried(targetSku, "inventory-put");
+    if (lookup.shopifySku !== targetSku) markSkuCarried(lookup.shopifySku, "inventory-put");
+  } else if (resp.status === 404) {
+    recordInventoryError({ notFound: true });
+    markSkuNotCarried(targetSku, "inventory-404", true);
+    if (lookup.shopifySku !== targetSku) markSkuNotCarried(lookup.shopifySku, "inventory-404", true);
+  } else {
+    recordInventoryError();
+  }
   // Update the stored push status row so subsequent webhooks have a current
   // snapshot.
   //
@@ -395,7 +435,17 @@ export async function pushInventoryUpdate(opts: {
     // from price imports, both of which filter on state === "pushed", so one
     // busy moment silently dropped a live SKU out of every future run.
     // Only a real rejection changes the state.
-    state: resp.ok ? lookup.state : isTransientStatus(resp.status) ? lookup.state : "failed",
+    // 404 means Jomashop does not carry this SKU. Keep the local row so
+    // Shopify visibility can still run, but do not keep PUTting it.
+    state: resp.ok
+      ? lookup.state === "failed" || lookup.state === "rejected"
+        ? "pushed"
+        : lookup.state
+      : resp.status === 404
+        ? lookup.state
+        : isTransientStatus(resp.status)
+          ? lookup.state
+          : "failed",
     lastStatus: resp.status,
     lastError: resp.ok ? null : resp.error ?? null,
     lastPayloadJson: nextPayloadJson,
@@ -409,6 +459,103 @@ export async function pushInventoryUpdate(opts: {
       : `PUT /v1/inventory/${targetSku} failed (${resp.status}): ${resp.error ?? "unknown"}`,
     details: { topic, body, response: resp.data ?? resp.error, shopifyVisibility: visibility },
   };
+}
+
+const INVENTORY_DEBOUNCE_MS = Math.max(
+  250,
+  Number(process.env.INVENTORY_WEBHOOK_DEBOUNCE_MS) || 2500,
+);
+
+type PendingInventory = {
+  shopifySku: string;
+  quantity: number | null;
+  topic: string;
+  shopDomain: string | null;
+  newShopifyPrice?: number | null;
+  bodyHash: string | null;
+  payload: unknown;
+  resolvers: Array<(result: { status: string; message: string; details?: unknown }) => void>;
+};
+
+const pendingInventory = new Map<string, PendingInventory>();
+const pendingTimers = new Map<string, NodeJS.Timeout>();
+const recentBodyHashes = new Map<string, number>();
+const BODY_HASH_TTL_MS = 60_000;
+
+function rememberBodyHash(hash: string | null): boolean {
+  if (!hash) return false;
+  const now = Date.now();
+  recentBodyHashes.forEach((at, k) => {
+    if (now - at > BODY_HASH_TTL_MS) recentBodyHashes.delete(k);
+  });
+  if (recentBodyHashes.has(hash)) return true;
+  recentBodyHashes.set(hash, now);
+  return false;
+}
+
+function enqueueInventoryUpdate(job: Omit<PendingInventory, "resolvers">): Promise<{
+  status: string;
+  message: string;
+  details?: unknown;
+}> {
+  return new Promise((resolve) => {
+    const key = `${job.shopDomain ?? ""}::${job.shopifySku}`;
+    const existing = pendingInventory.get(key);
+    if (existing) {
+      existing.quantity = job.quantity;
+      existing.topic = job.topic;
+      existing.newShopifyPrice = job.newShopifyPrice ?? existing.newShopifyPrice;
+      existing.bodyHash = job.bodyHash;
+      existing.payload = job.payload;
+      existing.resolvers.push(resolve);
+    } else {
+      pendingInventory.set(key, { ...job, resolvers: [resolve] });
+    }
+    const prev = pendingTimers.get(key);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(() => {
+      pendingTimers.delete(key);
+      const pending = pendingInventory.get(key);
+      pendingInventory.delete(key);
+      if (!pending) return;
+      void pushInventoryUpdate({
+        shopifySku: pending.shopifySku,
+        quantity: pending.quantity,
+        topic: pending.topic,
+        shopDomain: pending.shopDomain,
+        newShopifyPrice: pending.newShopifyPrice,
+      })
+        .then((result) => {
+          storage.appendWebhookEvent({
+            topic: pending.topic,
+            shopDomain: pending.shopDomain,
+            bodyHash: pending.bodyHash,
+            hmacVerified: true,
+            status: result.status,
+            message: result.message,
+            detailsJson: JSON.stringify({ payload: pending.payload, result: result.details ?? null, sku: pending.shopifySku }),
+            receivedAt: Date.now(),
+          });
+          storage.appendLog({
+            level: result.status === "applied" ? "info" : result.status === "rejected" ? "warn" : "info",
+            message: `inventory webhook for ${pending.shopifySku}: ${result.message}`,
+            detailsJson: JSON.stringify(result.details ?? null),
+            createdAt: Date.now(),
+          });
+          for (const r of pending.resolvers) r(result);
+        })
+        .catch((err) => {
+          const result = { status: "rejected", message: (err as Error).message };
+          for (const r of pending.resolvers) r(result);
+        });
+    }, INVENTORY_DEBOUNCE_MS);
+    timer.unref();
+    pendingTimers.set(key, timer);
+  });
+}
+
+export function __pendingInventoryCountForTest(): number {
+  return pendingInventory.size;
 }
 
 export function registerWebhookRoutes(app: Express): void {
@@ -514,41 +661,29 @@ export function registerWebhookRoutes(app: Express): void {
       return res.json({ ok: true, skipped: "sku lookup failed" });
     }
 
-    const result = await pushInventoryUpdate({
+    if (rememberBodyHash(bodyHash)) {
+      return res.json({ ok: true, deduped: true, sku });
+    }
+
+    // ACK immediately and coalesce bursts for the same SKU. Only this SKU
+    // is ever pushed — never the rest of the recorded catalog.
+    void enqueueInventoryUpdate({
       shopifySku: sku,
       quantity: available,
       topic,
       shopDomain,
-    });
-
-    storage.appendWebhookEvent({
-      topic,
-      shopDomain,
       bodyHash,
-      hmacVerified: true,
-      status: result.status,
-      message: result.message,
-      detailsJson: JSON.stringify({ payload, result: result.details ?? null, sku }),
-      receivedAt: Date.now(),
-    });
-    storage.appendLog({
-      level: result.status === "applied" ? "info" : "warn",
-      message: `inventory webhook for ${sku}: ${result.message}`,
-      detailsJson: JSON.stringify(result.details ?? null),
-      createdAt: Date.now(),
+      payload,
     });
 
-    return res.json({ ok: true, ...result });
+    return res.json({ ok: true, queued: true, sku });
   });
 
-  // Product update — when a product changes (price/title/inventory baked in),
-  // refresh inventory for any of its pushed variants. New products are NEVER
-  // created automatically.
-  app.post("/webhooks/shopify/products-update", async (req: RawBodyRequest, res: Response) => {
+  const handleProductWebhook = async (req: RawBodyRequest, res: Response, defaultTopic: string) => {
     const hmac = verifyShopifyWebhookHmac(req);
     const shopDomain =
       (req.headers["x-shopify-shop-domain"] as string | undefined) ?? null;
-    const topic = (req.headers["x-shopify-topic"] as string | undefined) ?? "products/update";
+    const topic = (req.headers["x-shopify-topic"] as string | undefined) ?? defaultTopic;
     const bodyHash = hashBody(req);
     if (!hmac.ok) {
       storage.appendWebhookEvent({
@@ -567,33 +702,55 @@ export function registerWebhookRoutes(app: Express): void {
       id?: number | string;
       variants?: Array<{ sku?: string; inventory_quantity?: number; price?: string }>;
     };
+    if (rememberBodyHash(bodyHash)) {
+      return res.json({ ok: true, deduped: true, productId: product.id ?? null });
+    }
     const variants = product.variants ?? [];
-    const results: Array<{ sku: string; status: string; message: string }> = [];
+    const queued: string[] = [];
     for (const v of variants) {
       const sku = (v.sku ?? "").trim();
       if (!sku) continue;
       const parsedPrice = v.price !== undefined && v.price !== null ? parseFloat(String(v.price)) : NaN;
-      const r = await pushInventoryUpdate({
+      void enqueueInventoryUpdate({
         shopifySku: sku,
         quantity: v.inventory_quantity ?? null,
         topic,
         shopDomain,
         newShopifyPrice: Number.isFinite(parsedPrice) ? parsedPrice : null,
+        bodyHash,
+        payload: { productId: product.id, sku },
       });
-      results.push({ sku, status: r.status, message: r.message });
+      queued.push(sku);
+    }
+    if (product.id !== undefined && product.id !== null) {
+      scheduleAutoCreateFromWebhook({
+        productId: String(product.id),
+        shopDomain,
+        topic,
+        webhookProduct: req.body,
+      });
     }
     storage.appendWebhookEvent({
       topic,
       shopDomain,
       bodyHash,
       hmacVerified: true,
-      status: results.some((r) => r.status === "applied") ? "applied" : "skipped",
-      message: `products/update processed ${results.length} variant(s)`,
-      detailsJson: JSON.stringify({ productId: product.id, results }),
+      status: "received",
+      message: `${topic} queued ${queued.length} variant inventory update(s); auto-create evaluated separately`,
+      detailsJson: JSON.stringify({ productId: product.id, queued }),
       receivedAt: Date.now(),
     });
-    return res.json({ ok: true, results });
-  });
+    return res.json({ ok: true, queued, productId: product.id ?? null });
+  };
+
+  // Product update — refresh inventory for THIS product's variants only, and
+  // consider auto-creating a Jomashop listing when the product is active.
+  app.post("/webhooks/shopify/products-update", (req: RawBodyRequest, res: Response) =>
+    handleProductWebhook(req, res, "products/update"),
+  );
+  app.post("/webhooks/shopify/products-create", (req: RawBodyRequest, res: Response) =>
+    handleProductWebhook(req, res, "products/create"),
+  );
 }
 
 // ---------- Register webhooks via Shopify Admin API ----------
@@ -623,6 +780,7 @@ export async function registerShopifyWebhooks(opts: {
   const targets = [
     { topic: "inventory_levels/update", address: `${base}/webhooks/shopify/inventory-levels-update` },
     { topic: "products/update", address: `${base}/webhooks/shopify/products-update` },
+    { topic: "products/create", address: `${base}/webhooks/shopify/products-create` },
   ];
 
   // List existing webhooks for this shop.

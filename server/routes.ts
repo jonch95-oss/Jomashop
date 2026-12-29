@@ -87,6 +87,14 @@ import {
 } from "./portal_reconcile";
 import { registerAutoSyncRoutes, startAutoSyncScheduler } from "./auto_sync";
 import { pushInventoryUpdate, registerWebhookRoutes, registerShopifyWebhooks } from "./webhooks";
+import {
+  registerAutoCreateRoutes,
+  setPushProductInvoker,
+  startAutoCreateScheduler,
+} from "./auto_create";
+import { startCarriedSkuRefresh, refreshCarriedSkus, carriedSetState } from "./carried_skus";
+import { getSyncMetrics } from "./sync_metrics";
+import { markSkuCarried } from "./carried_skus";
 import { heapMb, logMemory, rssMb } from "./memlog";
 import { lockStatus, releaseLock, withLockOr409 } from "./stability";
 import { compactifyMapped, type CompactMappedProduct } from "./compact_mapped";
@@ -4319,7 +4327,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // using the live category schema and the current commercial-discount
   // pricing logic. After a successful product POST, optionally updates
   // inventory for the variant SKU. Bulk push is intentionally NOT exposed.
-  app.post("/api/jomashop/push-product", async (req, res) => {
+  const handlePushProduct = async (req: { body?: any }, res: { status: (code: number) => any; json: (body: any) => any }) => {
     const body = (req.body || {}) as {
       product?: ShopifyProduct;
       variantSku?: string;
@@ -5196,6 +5204,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             lastPushedAt: Date.now(),
             updatedAt: Date.now(),
           });
+          markSkuCarried(String(variant?.vendor_sku ?? mapped.vendor_sku), "already-exists");
         } catch {
           // non-fatal
         }
@@ -5366,6 +5375,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           lastPushedAt: Date.now(),
           updatedAt: Date.now(),
         });
+        markSkuCarried(String(variant?.vendor_sku ?? mapped.vendor_sku), "product-create");
+        if (payload.vendor_sku) markSkuCarried(String(payload.vendor_sku), "product-create");
       } catch {
         // non-fatal
       }
@@ -5421,6 +5432,24 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         : null,
       warnings: mapped.warnings,
     });
+  };
+
+  app.post("/api/jomashop/push-product", (req, res) => handlePushProduct(req, res));
+  setPushProductInvoker(async (body) => {
+    let status = 200;
+    let json: any = null;
+    const fakeRes = {
+      status(code: number) {
+        status = code;
+        return fakeRes;
+      },
+      json(payload: any) {
+        json = payload;
+        return fakeRes;
+      },
+    };
+    await handlePushProduct({ body }, fakeRes);
+    return { status, json };
   });
 
   // ---------- Bulk repair workflow (XLSX export/import/apply/push) ----------
@@ -5708,6 +5737,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       topics: [
         { topic: "inventory_levels/update", url: `${base}/webhooks/shopify/inventory-levels-update` },
         { topic: "products/update", url: `${base}/webhooks/shopify/products-update` },
+        { topic: "products/create", url: `${base}/webhooks/shopify/products-create` },
       ],
     });
   });
@@ -5725,6 +5755,44 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // ---------- Automation / auto-sync (default disabled + dry-run) ----------
   registerAutoSyncRoutes(app);
   startAutoSyncScheduler();
+
+  app.get("/api/jomashop/sync-metrics", (_req, res) => {
+    res.json({
+      ok: true,
+      metrics: getSyncMetrics(),
+      carried: carriedSetState(),
+    });
+  });
+  app.post("/api/jomashop/carried-skus/refresh", async (_req, res) => {
+    const result = await refreshCarriedSkus({ force: true });
+    res.status(result.ok ? 200 : 502).json({ ...result, carried: carriedSetState() });
+  });
+  registerAutoCreateRoutes(app);
+  startCarriedSkuRefresh();
+  startAutoCreateScheduler();
+
+  // Best-effort: keep Shopify webhook subscriptions current (including
+  // products/create) without requiring a dashboard click after deploy.
+  const bootAppUrl = (process.env.APP_URL || process.env.SHOPIFY_APP_URL || "").replace(/\/$/, "");
+  if (bootAppUrl.startsWith("https://")) {
+    void registerShopifyWebhooks({ appUrl: bootAppUrl })
+      .then((result) => {
+        storage.appendLog({
+          level: result.ok ? "info" : "warn",
+          message: `Boot webhook registration: ${result.created.length} created, ${result.existing.length} existing, ${result.errors.length} error(s)`,
+          detailsJson: JSON.stringify(result),
+          createdAt: Date.now(),
+        });
+      })
+      .catch((err) => {
+        storage.appendLog({
+          level: "warn",
+          message: `Boot webhook registration failed: ${(err as Error).message}`,
+          detailsJson: null,
+          createdAt: Date.now(),
+        });
+      });
+  }
 
   return httpServer;
 }

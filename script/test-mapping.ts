@@ -7190,17 +7190,23 @@ async function runJomashopSessionEndpointFallback() {
   const jwtHeader = () => new Headers({ authorization: "Bearer fake.jwt.token" });
 
   try {
-    // Case 1: plural 404s, singular succeeds → login falls back and the
-    // subsequent request carries the bearer token.
+    // Case 1: singular 404s, plural succeeds → login falls back and the
+    // subsequent request carries the bearer token. Tokens are always obtained
+    // with POST; PUT /v1/session is never called.
     __resetSessionPathForTest();
     const hits: string[] = [];
     mockFetch((url, init) => {
-      if (url.includes("/v1/sessions")) {
-        hits.push("POST /v1/sessions");
+      const method = String(init?.method || "GET").toUpperCase();
+      if (url.includes("/v1/session") && method === "PUT") {
+        hits.push("PUT session");
+        return new Response("PUT forbidden", { status: 500 });
+      }
+      if (url.endsWith("/v1/session") || url.includes("/v1/session?")) {
+        hits.push("POST /v1/session");
         return new Response("Not Found", { status: 404 });
       }
-      if (url.includes("/v1/session")) {
-        hits.push("POST /v1/session");
+      if (url.includes("/v1/sessions")) {
+        hits.push("POST /v1/sessions");
         return new Response("", { status: 200, headers: jwtHeader() });
       }
       if (url.includes("/v1/categories")) {
@@ -7210,27 +7216,28 @@ async function runJomashopSessionEndpointFallback() {
       return new Response("unexpected", { status: 500 });
     });
     const r1 = await jomashopRequest({ path: "/v1/categories" });
-    assert(r1.ok, "404 on /v1/sessions falls back to /v1/session and request succeeds");
+    assert(r1.ok, "404 on /v1/session falls back to /v1/sessions and request succeeds");
     assert(
       hits.includes("POST /v1/sessions") && hits.includes("POST /v1/session"),
       "both session paths are probed when the first 404s",
     );
+    assert(!hits.includes("PUT session"), "login never uses PUT on the session endpoint");
 
     // Case 2: a non-404 error (bad credentials) on the default path must NOT be
     // masked by the fallback — it surfaces immediately.
     __resetSessionPathForTest();
-    let singularTried = false;
+    let pluralTried = false;
     mockFetch((url) => {
-      if (url.includes("/v1/sessions")) return new Response("Unauthorized", { status: 401 });
-      if (url.includes("/v1/session")) {
-        singularTried = true;
+      if (url.includes("/v1/sessions")) {
+        pluralTried = true;
         return new Response("", { status: 200, headers: jwtHeader() });
       }
+      if (url.includes("/v1/session")) return new Response("Unauthorized", { status: 401 });
       return new Response("unexpected", { status: 500 });
     });
     const r2 = await jomashopRequest({ path: "/v1/categories" });
     assert(!r2.ok && /401/.test(r2.error || ""), "401 on session login surfaces immediately (not masked by fallback)");
-    assert(!singularTried, "fallback path is NOT tried after a non-404 login error");
+    assert(!pluralTried, "fallback path is NOT tried after a non-404 login error");
 
     // Case 3: JOMASHOP_SESSION_PATH override pins the path (no probing).
     __resetSessionPathForTest();
