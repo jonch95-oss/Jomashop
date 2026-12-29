@@ -93,6 +93,23 @@ function normToken(s: string): string {
   return s.trim().toLowerCase();
 }
 
+/** Compare vendor/brand strings ignoring case, spacing, and punctuation so
+ *  "Tod's" matches a deny-list entry of "Tods". */
+function vendorKey(s: string): string {
+  return normToken(s).replace(/[^a-z0-9]+/g, "");
+}
+
+export function vendorIsDenied(vendor: string | null | undefined, denyVendors: string[]): boolean {
+  const raw = normToken(String(vendor ?? ""));
+  const key = vendorKey(String(vendor ?? ""));
+  if (!raw && !key) return false;
+  return denyVendors.some((entry) => {
+    const denied = normToken(entry);
+    if (!denied) return false;
+    return denied === raw || vendorKey(denied) === key;
+  });
+}
+
 export function getAutoCreateConfig(): AutoCreateConfig {
   return {
     // Default ON after deploy. Set AUTO_CREATE_ENABLED=false to disable.
@@ -160,11 +177,11 @@ export function evaluateAutoCreateEligibility(
   if (cfg.allowTags.length > 0 && !cfg.allowTags.some((t) => tags.includes(t))) {
     return { ok: false, reason: "missing required allow-list tag" };
   }
-  const vendor = normToken(String((product as any)?.vendor ?? (product as any)?.brand ?? ""));
-  if (vendor && cfg.denyVendors.includes(vendor)) {
-    return { ok: false, reason: `denied by vendor/brand (${vendor})` };
+  const vendor = String((product as any)?.vendor ?? (product as any)?.brand ?? "");
+  if (vendorIsDenied(vendor, cfg.denyVendors)) {
+    return { ok: false, reason: `denied by vendor/brand (${normToken(vendor)})` };
   }
-  if (cfg.allowVendors.length > 0 && !cfg.allowVendors.includes(vendor)) {
+  if (cfg.allowVendors.length > 0 && !vendorIsDenied(vendor, cfg.allowVendors)) {
     return { ok: false, reason: "vendor/brand not on allow list" };
   }
   return { ok: true };
@@ -422,6 +439,8 @@ export async function runAutoCreateSweep(opts: { dryRun: boolean; source: "manua
   if (sweepRunning) {
     return { ...empty, errors: ["An auto-create sweep is already running."], note: "Skipped — previous run still in progress." };
   }
+  // Re-read env on every sweep so AUTO_CREATE_DENY_VENDORS is applied to
+  // both live runs and dry runs, even if the process started earlier.
   const cfg = getAutoCreateConfig();
   if (!cfg.enabled && !opts.dryRun) {
     return { ...empty, ok: true, note: "Auto-create is disabled (AUTO_CREATE_ENABLED=false)." };
@@ -458,7 +477,13 @@ export async function runAutoCreateSweep(opts: { dryRun: boolean; source: "manua
     await streamShopifyProducts(async (page) => {
       for (const product of page) {
         scanned += 1;
-        const eligibility = evaluateAutoCreateEligibility(product, { ...cfg, enabled: true });
+        // Dry-run and live sweeps share the same eligibility gate, including
+        // AUTO_CREATE_DENY_VENDORS. `enabled: true` lets a dry run still
+        // classify products when the live scheduler is off.
+        const eligibility = evaluateAutoCreateEligibility(product, {
+          ...getAutoCreateConfig(),
+          enabled: true,
+        });
         const title = product.title ?? null;
         const brand = product.vendor ?? null;
         const pid = productIdOf(product);

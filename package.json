@@ -10,7 +10,8 @@
     "check": "tsc",
     "test:mapping": "tsx script/test-mapping.ts",
     "test:inventory": "tsx script/test-inventory-sync.ts",
-    "test": "npm run test:mapping && npm run test:inventory",
+    "test:ops-auth": "tsx script/test-ops-admin-auth.ts",
+    "test": "npm run test:mapping && npm run test:inventory && npm run test:ops-auth",
     "db:push": "drizzle-kit push"
   },
   "dependencies": {
