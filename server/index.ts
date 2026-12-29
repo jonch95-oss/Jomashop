@@ -12,6 +12,7 @@ import {
   looksLikeJwt,
   verifyShopifySessionToken,
 } from "./embedded_auth";
+import { adminApiConfigured, bearerMatchesAdminToken } from "./admin_auth";
 
 installProcessHandlers();
 
@@ -102,11 +103,11 @@ function requireAdminToken(req: Request, res: Response, next: NextFunction) {
   // the client can authenticate.
   if (req.path.startsWith("/api/public/") || req.path.startsWith("/public/")) return next();
 
-  const token = process.env.ADMIN_TOKEN?.trim();
   const bearer = bearerFromAuthorization(req.headers.authorization);
 
-  // 1) Standalone mode: exact ADMIN_TOKEN match (existing behavior).
-  if (token && bearer === token) return next();
+  // 1) Standalone mode: ADMIN_TOKEN, or optional OPS_ADMIN_TOKEN when set.
+  //    Comparison is constant-time. Empty OPS_ADMIN_TOKEN never authorizes.
+  if (bearerMatchesAdminToken(bearer)) return next();
 
   // 2) Embedded mode: a valid Shopify App Bridge session token (JWT signed
   //    with SHOPIFY_CLIENT_SECRET) is accepted in place of ADMIN_TOKEN.
@@ -121,7 +122,7 @@ function requireAdminToken(req: Request, res: Response, next: NextFunction) {
     console.warn(`[embedded-auth] no Authorization bearer on ${req.path}`);
   }
 
-  if (!token) {
+  if (!adminApiConfigured()) {
     if (process.env.NODE_ENV === "production") {
       return res.status(503).json({
         error: "Admin API disabled",
